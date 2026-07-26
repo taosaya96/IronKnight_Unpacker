@@ -1,0 +1,27 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# 解包输出
+out/
+_manifest.tsv
+_test_out/
+
+# 游戏资源（切勿提交版权内容）
+*.vfs
+*.nif
+*.hkx
+*.dds
+*.mses
+*.gfx
+*.bnk
+*.wem
+
+# 编辑器 / 系统
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

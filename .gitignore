@@ -8,6 +8,8 @@ venv/
 # 解包输出
 out/
 _manifest.tsv
+_name_map.tsv
+_name_map2.tsv
 _test_out/
 
 # 游戏资源（切勿提交版权内容）

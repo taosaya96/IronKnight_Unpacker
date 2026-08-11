@@ -10,6 +10,17 @@
 - 文件名以 hash 存于尾部目录（XOR 0xCC），本工具用 magic 猜扩展名 + 顺序编号命名；
   若已有运行期 dump 的明文，可用 --verify 交叉校验内容一致性。
 
+命名规则（优化后）：
+  基础名 = {6位索引}_{数据偏移}{扩展名}，例如 000009_1a2e.xml
+  若能从内容提取可读标签，则插入标签 = {索引}_{标签}_{偏移}{扩展名}：
+    - XML(BTree)     取 Name 属性 → 行为树中文名（播放特效/DelayTime…）
+    - XML(属性表/刷怪表) 取 Name / 根标签（SH_RES_*、EntityGroupInfo…）
+    - GFX(Scaleform) 取内嵌面板名（Panel_DepotMain…）
+    - JSON           取首个键名（EXTRACT_ATTACH_DESC…）
+    - TXT            取内嵌原始文件名或首个可读 token（W_M_B_1H_DSJ_1.hkt…）
+    - SHADER         取 #include 的头文件名（GeUber3DSMAX.fxh…）
+  索引+偏移始终保留，确保文件名唯一且可回溯；_manifest.tsv 记录 label/filename 全量映射。
+
 用法：
   # 默认在 --vfs-dir 指向的目录里找 <name>.vfs，解到 --out-dir/<name>/
   python vfs_unpack.py data1 --vfs-dir=D:/game/vfs --out-dir=D:/out
@@ -25,7 +36,7 @@
   --plain-dir=DIR   运行期 dump 的明文目录（默认 C:/Windows/Temp/tieji_vfs）
   --limit=N         每个 vfs 最多解 N 个文件（调试用）
 """
-import os, sys, zlib, struct, hashlib
+import os, sys, zlib, struct, hashlib, re
 
 # 默认路径（可被命令行参数覆盖）
 VFS_DIR = os.getcwd()
@@ -52,6 +63,200 @@ def _find_next_zlib(data, start, size, probe=512, max_scan=0x2000000):
                 pass
         j += 1
     return -1
+
+
+def _sanitize(label, maxlen=40):
+    """把标签清洗成安全的文件名片段：去非法字符、限长、保留中文。"""
+    if not label:
+        return ""
+    # Windows 非法字符 + 控制字符 -> 下划线
+    label = re.sub(r'[\x00-\x1f<>:"/\\|?*]+', "_", label)
+    label = label.strip(" ._")
+    # 去掉标签里自带的已知扩展名后缀，避免双扩展名（如 xxx.btree.xml）
+    label = re.sub(r'\.(btree|xml|nif|dds|hkt|hkx|lua|txt|json|gfx|shader|fxh)$', "", label, flags=re.I)
+    label = label.strip(" ._")
+    if len(label) > maxlen:
+        label = label[:maxlen]
+    return label
+
+
+# ── hkx（Havok）标签支持 ──────────────────────────────────────────────
+# 说明：Havok 2014 packfile 里【动作名】(idle/attack/run) 被压缩/索引化存储，
+#       明文挖不出来；能可靠拿到的只有【类型】和部分【骨架名】。
+#       动作名真正的定义在 data1 的 XML（AttackDownFinish、2HLongBlade_Attack…），
+#       客户端按路径 hash 去 actor.vfs 取动画，故 hkx→动作名需 hash 反查（另做）。
+# 因此这里的标签策略：{类型}[_骨架名]，例如 anim_Camera / skel_Man_Default / behavior_Horse。
+
+_SKEL_DICT = None  # 惰性加载的骨架名字典（长名在前）
+
+def _load_skel_dict():
+    """加载 out/actor/_skel_dict.txt；不存在则返回空表。"""
+    global _SKEL_DICT
+    if _SKEL_DICT is not None:
+        return _SKEL_DICT
+    _SKEL_DICT = []
+    for base in (os.path.join(OUT_ROOT, "actor", "_skel_dict.txt"),
+                 os.path.join(os.path.dirname(__file__), "_skel_dict.txt")):
+        if os.path.isfile(base):
+            try:
+                with open(base, "r", encoding="utf-8") as f:
+                    _SKEL_DICT = [ln.strip() for ln in f if ln.strip()]
+                break
+            except Exception:
+                pass
+    # 按长度降序，避免 Horse 抢先于 HorseDefault
+    _SKEL_DICT.sort(key=lambda s: -len(s))
+    return _SKEL_DICT
+
+
+def hkx_classify(head):
+    """按 Havok 类名判断 hkx 类型（只看头部即可）。
+    优先级：animation > cloth > behavior > skeleton > physics > scene > other。"""
+    has_anim = (b"hkaSplineCompressedAnimation" in head
+                or b"hkaInterleavedUncompressedAnimation" in head)
+    if has_anim:
+        return "anim"
+    if b"hclSimClothData" in head or b"hclClothData" in head:
+        return "cloth"
+    if b"hkbBehaviorGraph" in head or b"hkbProjectData" in head:
+        return "behavior"
+    if b"hkaSkeleton" in head:
+        return "skel"
+    if b"hkpRigidBody" in head or b"hkpConstraintData" in head:
+        return "physics"
+    if b"hkxScene" in head:
+        return "scene"
+    if b"hkaSkeletonMapper" in head:
+        return "mapper"
+    return "hkx"
+
+
+def hkx_label(buf):
+    """给 hkx 生成标签：{类型}[_骨架名]。失败返回类型名本身。"""
+    head = buf[:0x4000]
+    kind = hkx_classify(head)
+    name = None
+    if kind == "behavior":
+        # 行为图：直接取 "XXX.hkb" 文件名（最可靠）
+        m = re.search(rb"([A-Za-z0-9_]{2,40})\.hkb", buf)
+        if m:
+            cand = m.group(1).decode("latin1")
+            if not cand.startswith(("hk", "Hk", "hK")):
+                name = cand
+    if name is None:
+        # 用骨架名字典匹配（长名优先）。字典已剔除 Havok 类名/字段名假阳性。
+        # 通用短名（无下划线且 <8 字符）需词边界，防 hkxCamera 类名误判。
+        for sk in _load_skel_dict():
+            enc = sk.encode()
+            pos = buf.find(enc)
+            if pos < 0:
+                continue
+            if "_" not in sk and len(sk) < 8:
+                # 逐个出现点检查词边界（前后非字母数字才算独立词）
+                ok = False
+                while pos >= 0:
+                    prev = buf[pos-1:pos]
+                    nxt = buf[pos+len(enc):pos+len(enc)+1]
+                    pa = prev.isalnum() if prev else False
+                    na = nxt.isalnum() if nxt else False
+                    if not pa and not na:
+                        ok = True
+                        break
+                    pos = buf.find(enc, pos+1)
+                if not ok:
+                    continue
+            name = sk
+            break
+    if name:
+        return f"{kind}_{name}"
+    return kind
+
+
+def content_label(buf, ext):
+    """从文件内容提取可读标签，用于文件名。失败返回 None。"""
+    if ext in (".hkx", ".hkt"):
+        return hkx_label(buf)
+    b = buf[:1024]
+    if ext == ".xml":
+        # 提取根标签 + 可读属性
+        try:
+            text = b.split(b"\x00", 1)[0].decode("gb2312", "replace")
+        except Exception:
+            return None
+        root = re.search(r"<([A-Za-z_]\w*)[\s>]", text)
+        rootn = root.group(1) if root else "?"
+        if rootn == "BTree":
+            # 行为树：取 Name 属性（中文名）
+            m = re.search(r'Name="([^"]{1,24})"', text)
+            if m:
+                lab = m.group(1)
+                # 过滤掉纯数字/太短的
+                if len(lab) >= 2 and not lab.isdigit():
+                    return lab
+        elif rootn in ("PropertySheet", "EntityGroupInfo") or rootn.startswith("SH_RES_"):
+            # 属性表/刷怪表：优先取 Name，否则用根标签名本身
+            for k in ("Name", "FileName", "ID"):
+                m = re.search(k + r'="([^"]{1,24})"', text)
+                if m:
+                    lab = m.group(1)
+                    if len(lab) >= 2:
+                        return lab
+            if rootn.startswith("SH_RES_"):
+                return rootn
+        # 只要根名有意义
+        if rootn not in ("BTree", "Node", "Head", "root", "?"):
+            return rootn
+        return None
+
+    if ext == ".gfx":
+        # GFX 头后内嵌面板名（如 Panel_DepotMain）
+        try:
+            text = b.decode("latin1")
+        except Exception:
+            return None
+        m = re.search(r"Panel_[A-Za-z0-9_]{2,24}", text)
+        if m:
+            return m.group(0)
+        return None
+
+    if ext == ".json":
+        try:
+            text = b.decode("utf-8", "replace")
+        except Exception:
+            return None
+        m = re.search(r'"([A-Za-z_]\w{2,24})"\s*:', text)
+        if m:
+            return m.group(1)
+        return None
+
+    if ext == ".txt":
+        # 有些 txt 内嵌原始文件名（如 xxx.hkt / xxx.nif）
+        try:
+            text = b.decode("latin1")
+        except Exception:
+            return None
+        m = re.search(r'([A-Za-z0-9_]+\.(?:hkt|nif|kf|kfm|dds|tga|xml|txt|bnk|ini|csv))', text)
+        if m:
+            return m.group(1)
+        # 否则取足够长的可读 ascii token（>=4）
+        m = re.search(r'[A-Za-z][A-Za-z0-9_]{3,40}', text)
+        if m:
+            return m.group(0)
+        return None
+
+    if ext == ".shader":
+        # 取 #include 的文件名或路径尾
+        try:
+            text = b.decode("latin1")
+        except Exception:
+            return None
+        m = re.search(r'#include\s+"?([^"\n]+?\.(?:fxh|hlsli|hlsl|inc))', text)
+        if m:
+            # 取路径最后一段作为标签
+            return re.split(r"[/\\]", m.group(1))[-1]
+        return None
+
+    return None
 
 
 def sniff_ext(buf):
@@ -118,7 +323,7 @@ def unpack(name, verify=False, limit=None):
     nblocks = 0
     matched = 0
     manifest = open(os.path.join(outdir, "_manifest.tsv"), "w", encoding="utf-8")
-    manifest.write("index\toffset\tsize\text\tblocks\tmd5\tgt_match\n")
+    manifest.write("index\toffset\tsize\text\tblocks\tmd5\tlabel\tfilename\tgt_match\n")
 
     file_start_off = pos
     DIR_TAIL = 0x4000000  # 尾部目录区大小上限（超过则认定进入目录，停止）
@@ -178,9 +383,14 @@ def unpack(name, verify=False, limit=None):
                             matched += 1
                             break
             fname = f"{file_idx:06d}_{file_start_off:x}{ext}"
+            # 尝试从内容提取可读标签，拼入文件名
+            label = _sanitize(content_label(buf, ext))
+            if label:
+                label = label.replace(" ", "_")
+                fname = f"{file_idx:06d}_{label}_{file_start_off:x}{ext}"
             with open(os.path.join(outdir, fname), "wb") as f:
                 f.write(buf)
-            manifest.write(f"{file_idx}\t0x{file_start_off:x}\t{len(buf)}\t{ext}\t{blocks_in_file}\t{md5}\t{gtm}\n")
+            manifest.write(f"{file_idx}\t0x{file_start_off:x}\t{len(buf)}\t{ext}\t{blocks_in_file}\t{md5}\t{label}\t{fname}\t{gtm}\n")
             file_idx += 1
             nfiles += 1
             cur = bytearray()
